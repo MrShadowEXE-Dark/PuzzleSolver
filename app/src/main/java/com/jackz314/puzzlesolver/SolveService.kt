@@ -659,7 +659,12 @@ class SolveService : Service() {
                                 (if (puzzleNums.size > 0) "missing ${(1..36).filter {!intPuzzleNums.contains(it)}}"
                                 else "extra ${puzzleNums.groupingBy {it}.eachCount().filter {it.value > 1}}")))
                     } else {//success
-                        it.resume(Pair(puzzleNums, puzzleType))
+                        //OCR order is not guaranteed, sort into rows then columns
+                        val sorted = puzzleNums.sortedBy { e -> e.boundingBox!!.centerY() }
+                            .chunked(boardSize)
+                            .flatMap { row -> row.sortedBy { e -> e.boundingBox!!.centerX() } }
+                            .toMutableList()
+                        it.resume(Pair(sorted, puzzleType))
                     }
                 }.addOnFailureListener {e ->
                     // Task failed with an exception
@@ -674,16 +679,24 @@ class SolveService : Service() {
         //recognize text
         setStatusText("Finding Puzzle")
         if (mExpIdle) {
+            TextRecognition.getClient().process(InputImage.fromBitmap(bitmap, 0))
+                .addOnSuccessListener { screen ->
             try {
-                val boardNode = gestureService
-                    .rootInActiveWindow.findAccessibilityNodeInfosByText("Best Time")[0]
-                    .parent.parent.parent.getChild(2)
-                Log.d(TAG, "process: board node: $boardNode")
-                val boardSize = sqrt(boardNode.childCount.toDouble()).toInt()
-                if (boardNode.childCount < 8 || boardSize * boardSize != boardNode.childCount) throw IllegalArgumentException(
-                    "Board size is not right: ${boardNode.childCount}"
-                )
-                val boardBounds = Rect().also {boardNode.getBoundsInScreen(it)}
+                //find the board by its numbers, independent of the game language
+                val tol = bitmap.width / 20
+                val all = screen.textBlocks.flatMap { it.lines }.flatMap { it.elements }
+                    .filter { val n = it.text.toIntOrNull(); n != null && n in 1..100 }
+                    .mapNotNull { it.boundingBox }
+                val cells = all.filter { a -> all.count { b -> kotlin.math.abs(a.centerY() - b.centerY()) < tol } >= 3 }
+                if (cells.size < 8) throw IllegalArgumentException("Board not found")
+                val xs = cells.map { it.centerX() }.sorted()
+                val boardSize = 1 + xs.zipWithNext().count { (l, r) -> r - l > tol }
+                if (boardSize < 3) throw IllegalArgumentException("Board size is not right: $boardSize")
+                val cell = (xs.last() - xs.first()).toFloat() / (boardSize - 1)
+                val left = max(0, (xs.first() - cell / 2).toInt())
+                val top = max(0, (cells.minOf { it.centerY() } - cell / 2).toInt())
+                val side = (cell * boardSize).toInt()
+                val boardBounds = Rect(left, top, min(bitmap.width, left + side), min(bitmap.height, top + side))
                 val blockSideLen = (boardBounds.right - boardBounds.left).toFloat() / boardSize
                 xStart = boardBounds.left + blockSideLen / 2
                 yStart = boardBounds.top + blockSideLen / 2
@@ -854,7 +867,8 @@ class SolveService : Service() {
                 ).show()
                 parsePuzzleOCR(bitmap)
             }
-
+                }
+                .addOnFailureListener { parsePuzzleOCR(bitmap) }
         } else {
             parsePuzzleOCR(bitmap)
         }
